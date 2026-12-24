@@ -1,203 +1,135 @@
-#!/usr/bin/env python3
-"""
-Baseline & verification reference for:
-  Separating polynomial vs extensive average-sign decay in Hirsch Z_2 DQMC
-  on bipartite Dirac lattices (pi-flux square lattice, Delta_tau = 0.1).
-
-This script provides:
-  1. Exact 2x2 pi-flux square lattice Hirsch Z_2 DQMC determinant calculator
-     (Delta_tau = 0.1) verifying exact sign-freedom (<s_conf> = +1.000000 for all
-     4096 configurations at M=3) at the bipartite Dirac point (t' = 0, mu = 0).
-  2. Deterministic-seed Metropolis DQMC on 2x2 pi-flux at U = 2, beta = 2.0 (target
-     coupling control) and U = 6, beta = 4.0 (strong-coupling sign-flip demonstration
-     showing exact <s> = 1 at lambda = 0 vs genuine <s> < 1 at t' != 0 or mu != 0).
-  3. Pre-registered AIC/BIC polynomial-vs-exponential model-comparison helper
-     for Track B submissions across L in {2, 3, 4, 6, 8}.
-
-Dependencies: Python 3.10+, NumPy only.
-"""
-from __future__ import annotations
-
-import json
-import math
-from pathlib import Path
-from typing import Dict
-
+"""Average sign of determinant quantum Monte Carlo for the Hubbard model on the pi-flux square lattice
+with a diagonal hopping t' or a chemical potential mu. Hopping t = 1. Definitions: README.md."""
 import numpy as np
 
 
-def build_piflux_hopping(lx: int, ly: int, tp: float = 0.0) -> np.ndarray:
-    ns = lx * ly
-    k_mat = np.zeros((ns, ns), dtype=np.float64)
-    for x in range(lx):
-        for y in range(ly):
-            i = x + lx * y
-            jx = ((x + 1) % lx) + lx * y
-            k_mat[i, jx] += -1.0
-            k_mat[jx, i] += -1.0
-            jy = x + lx * ((y + 1) % ly)
-            phase = -1.0 if (x & 1) else 1.0
-            k_mat[i, jy] += -1.0 * phase
-            k_mat[jy, i] += -1.0 * phase
-            if abs(tp) > 0.0:
-                for dx, dy in ((1, 1), (1, -1)):
-                    jd = ((x + dx) % lx) + lx * ((y + dy) % ly)
-                    k_mat[i, jd] += -tp
-                    k_mat[jd, i] += -tp
-    return k_mat
+def seam_sign(L):
+    """Sign of the hops across the boundary; it keeps the Dirac points on the momentum grid for every even L."""
+    return (-1.0) ** (L // 2)
 
 
-def matrix_exp_sym(mat: np.ndarray, scale: float) -> np.ndarray:
-    evals, evecs = np.linalg.eigh(mat)
-    return (evecs * np.exp(scale * evals)) @ evecs.T
+def translations(Lx, Ly, seam):
+    N = Lx * Ly
+    Tx, Ty = np.zeros((N, N)), np.zeros((N, N))
+    for x in range(Lx):
+        for y in range(Ly):
+            r = x + Lx * y
+            Tx[(x + 1) % Lx + Lx * y, r] = seam if x == Lx - 1 else 1.0
+            Ty[x + Lx * ((y + 1) % Ly), r] = (-1.0) ** x * (seam if y == Ly - 1 else 1.0)
+    return Tx, Ty
 
 
-def hirsch_alpha(u_val: float, dtau: float) -> float:
-    return math.acosh(math.exp(0.5 * dtau * u_val))
+def hopping(Lx, Ly, tp, mu, seam):
+    """One-particle matrix h(t', mu). seam = 0 gives open boundaries (used only in tests)."""
+    Tx, Ty = translations(Lx, Ly, seam)
+    return -(Tx + Tx.T + Ty + Ty.T) - tp * (Tx + Tx.T) @ (Ty - Ty.T) - mu * np.eye(Lx * Ly)
 
 
-def det_weight(exp_k: np.ndarray, exp_mu: float, alpha: float, spins: np.ndarray) -> float:
-    m_slices, ns = spins.shape
-    b_up = np.eye(ns, dtype=np.float64)
-    b_dn = np.eye(ns, dtype=np.float64)
-    for l in range(m_slices):
-        v_up = np.exp(alpha * spins[l]) * exp_mu
-        v_dn = np.exp(-alpha * spins[l]) * exp_mu
-        b_up = (exp_k * v_up) @ b_up
-        b_dn = (exp_k * v_dn) @ b_dn
-    eye = np.eye(ns, dtype=np.float64)
-    return float(np.linalg.det(eye + b_up) * np.linalg.det(eye + b_dn))
+def expm_sym(h, s):
+    e, u = np.linalg.eigh(h)
+    return (u * np.exp(s * e)) @ u.T
 
 
-def exact_enumeration_2x2(u_val: float, dtau: float, m_slices: int, tp: float, mu: float) -> Dict[str, float]:
-    ns = 4
-    k_mat = build_piflux_hopping(2, 2, tp=tp)
-    exp_k = matrix_exp_sym(k_mat, -dtau)
-    alpha = hirsch_alpha(u_val, dtau)
-    exp_mu = math.exp(dtau * mu)
-
-    n_bits = m_slices * ns
-    n_cfg = 1 << n_bits
-    w_sum = 0.0
-    abs_w_sum = 0.0
-    neg_count = 0
-    for idx in range(n_cfg):
-        bits = np.array([(idx >> b) & 1 for b in range(n_bits)], dtype=np.float64)
-        spins = (2.0 * bits - 1.0).reshape(m_slices, ns)
-        w = det_weight(exp_k, exp_mu, alpha, spins)
-        w_sum += w
-        abs_w_sum += abs(w)
-        if w < -1e-12:
-            neg_count += 1
-    return {
-        "U": u_val,
-        "M": m_slices,
-        "beta": round(m_slices * dtau, 6),
-        "n_configs": n_cfg,
-        "avg_sign": w_sum / abs_w_sum,
-        "neg_fraction": neg_count / n_cfg,
-    }
+def hs_coupling(U, dtau):
+    return np.arccosh(np.exp(0.5 * dtau * U))
 
 
-def metropolis_dqmc_2x2(
-    u_val: float, dtau: float, m_slices: int, tp: float, mu: float, n_sweeps: int = 600, seed: int = 42
-) -> Dict[str, float]:
-    rng = np.random.default_rng(seed)
-    ns = 4
-    k_mat = build_piflux_hopping(2, 2, tp=tp)
-    exp_k = matrix_exp_sym(k_mat, -dtau)
-    alpha = hirsch_alpha(u_val, dtau)
-    exp_mu = math.exp(dtau * mu)
-
-    spins = rng.choice([-1.0, 1.0], size=(m_slices, ns))
-    w_cur = det_weight(exp_k, exp_mu, alpha, spins)
-    warmup = n_sweeps // 4
-    signs = []
-    for sw in range(n_sweeps):
-        for l in range(m_slices):
-            for i in range(ns):
-                spins[l, i] = -spins[l, i]
-                w_new = det_weight(exp_k, exp_mu, alpha, spins)
-                ratio = abs(w_new) / max(abs(w_cur), 1e-300)
-                if ratio >= 1.0 or rng.random() < ratio:
-                    w_cur = w_new
-                else:
-                    spins[l, i] = -spins[l, i]
-        if sw >= warmup:
-            signs.append(1.0 if w_cur >= 0.0 else -1.0)
-
-    arr = np.array(signs, dtype=np.float64)
-    n_blk = 10
-    blk_size = len(arr) // n_blk
-    blks = np.array([np.mean(arr[b * blk_size : (b + 1) * blk_size]) for b in range(n_blk)])
-    mean_s = float(np.mean(blks))
-    se_s = float(np.std(blks, ddof=1) / math.sqrt(n_blk))
-    return {
-        "U": u_val,
-        "M": m_slices,
-        "beta": round(m_slices * dtau, 6),
-        "n_meas_sweeps": len(signs),
-        "avg_sign": mean_s,
-        "se_sign": se_s,
-    }
+def transpose(a):
+    return np.swapaxes(a, -1, -2)
 
 
-def aic_bic_sign_test(beta_n: np.ndarray, avg_sign: np.ndarray, se_sign: np.ndarray) -> Dict[str, float]:
-    y = np.log(avg_sign)
-    sigma_y = se_sign / avg_sign
-    w = 1.0 / (sigma_y ** 2)
-    n = len(y)
-
-    def wls(x_col: np.ndarray):
-        X = np.column_stack([np.ones(n), x_col])
-        xt_w = X.T * w
-        beta_hat = np.linalg.solve(xt_w @ X, xt_w @ y)
-        resid = y - X @ beta_hat
-        chi2 = float(np.sum(w * resid ** 2))
-        return beta_hat, chi2, chi2 + 4.0, chi2 + 2.0 * math.log(n)
-
-    p_hat, chi2_p, aic_p, bic_p = wls(-np.log(beta_n))
-    e_hat, chi2_e, aic_e, bic_e = wls(-beta_n)
-    return {
-        "poly_alpha": float(p_hat[1]),
-        "poly_chi2": chi2_p,
-        "poly_AIC": aic_p,
-        "poly_BIC": bic_p,
-        "exp_Delta_f": float(e_hat[1]),
-        "exp_chi2": chi2_e,
-        "exp_AIC": aic_e,
-        "exp_BIC": bic_e,
-        "delta_BIC_poly_minus_exp": bic_p - bic_e,
-    }
+def identity_udt(shape):
+    e = np.broadcast_to(np.eye(shape[-1]), shape + shape[-1:])
+    return e, np.ones(shape), e
 
 
-def main():
-    dtau = 0.1
-    exact_u2 = exact_enumeration_2x2(2.0, dtau, m_slices=3, tp=0.0, mu=0.0)
-    assert abs(exact_u2["avg_sign"] - 1.0) < 1e-12 and exact_u2["neg_fraction"] == 0.0
-
-    # Strong-coupling 2x2 demonstration (U=6, beta=4.0, M=40): exact sign-free at (0,0),
-    # genuine negative signs once bipartite symmetry is broken by t' or mu.
-    mc_u6 = []
-    for tp, mu in [(0.0, 0.0), (0.3, 0.0), (0.5, 0.0), (0.0, 1.0)]:
-        res = metropolis_dqmc_2x2(6.0, dtau, m_slices=40, tp=tp, mu=mu, n_sweeps=500, seed=42)
-        res.update({"tp": tp, "mu": mu})
-        mc_u6.append(res)
-
-    out = {
-        "problem": "dqmc-sign-scaling-bipartite-baseline-2x2",
-        "dtau": dtau,
-        "exact_sign_free_control_U2_M3": exact_u2,
-        "metropolis_2x2_U6_beta4p0": mc_u6,
-    }
-    out_path = Path(__file__).resolve().parent / "results.json"
-    out_path.write_text(json.dumps(out, indent=2) + "\n")
-
-    print(f"Exact sign-free control (U=2, M=3, 4096 configs): <s>={exact_u2['avg_sign']:.6f}, neg_frac={exact_u2['neg_fraction']:.5f}")
-    print("Metropolis 2x2 pi-flux DQMC (U=6, M=40, beta=4.0):")
-    for r in mc_u6:
-        print(f"  tp={r['tp']:.1f} mu={r['mu']:.1f}: <s>={r['avg_sign']:.5f} +/- {r['se_sign']:.5f}")
+def udt(a, t):
+    """Factors u, d, t' with a @ t = u diag(d) t'; QR with columns presorted by norm."""
+    p = np.argsort(-np.linalg.norm(a, axis=-2), axis=-1)
+    u, r = np.linalg.qr(np.take_along_axis(a, p[..., None, :], -1))
+    d = np.abs(np.diagonal(r, axis1=-2, axis2=-1))
+    return u, d, (r / d[..., None]) @ np.take_along_axis(t, p[..., None], -2)
 
 
-if __name__ == "__main__":
-    main()
+def green(left, right):
+    """Inverse, sign and log|det| of 1 + (ul dl tl)(ur dr tr)^T, large and small scales kept apart."""
+    (ul, dl, tl), (ur, dr, tr) = left, right
+    lb, ls = np.maximum(dl, 1.0), np.minimum(dl, 1.0)
+    rb, rs = np.maximum(dr, 1.0), np.minimum(dr, 1.0)
+    o = transpose(ul) @ ur
+    m = o / lb[..., None] / rb[..., None, :] + ls[..., None] * (tl @ transpose(tr)) * rs[..., None, :]
+    g = (ur / rb[..., None, :]) @ np.linalg.solve(m, transpose(ul) / lb[..., None])
+    sign_o, _ = np.linalg.slogdet(o)
+    sign_m, log_m = np.linalg.slogdet(m)
+    return g, sign_o * sign_m, log_m + np.log(lb).sum(-1) + np.log(rb).sum(-1)
+
+
+def slogdet_weight(sigma, h, U, dtau, spin, block=5):
+    """Sign and log|det| of 1 + B_M ... B_1, B_l = exp(-dtau h) diag(exp(spin alpha sigma_l)).
+    sigma has shape (..., M, N)."""
+    M, N = sigma.shape[-2:]
+    ek, alpha = expm_sym(h, -dtau), spin * hs_coupling(U, dtau)
+    one = identity_udt(sigma.shape[:-2] + (N,))
+    u, d, t = one
+    for start in range(0, M, block):
+        a = u * d[..., None, :]
+        for l in range(start, min(start + block, M)):
+            a = ek @ (np.exp(alpha * sigma[..., l, :])[..., None] * a)
+        u, d, t = udt(a, t)
+    return green((u, d, t), one)[1:]
+
+
+def sweeps(h_up, h_dn, U, dtau, M, chains, rng, block=5):
+    """Metropolis sampling of |det_up det_dn| with independent chains. After each sweep yields
+    sigma (chains, M, N), signs (2, chains), log|W| (chains) and the largest error of the
+    propagated Green function found at a stabilization."""
+    N = len(h_up)
+    alpha = hs_coupling(U, dtau) * np.array([1.0, -1.0])[:, None, None]
+    ek = np.stack([expm_sym(h, -dtau) for h in (h_up, h_dn)])[:, None]
+    ek_inv = np.stack([expm_sym(h, dtau) for h in (h_up, h_dn)])[:, None]
+    sigma = rng.choice([-1.0, 1.0], size=(chains, M, N))
+    blocks = [range(s, min(s + block, M)) for s in range(0, M, block)]
+    one = identity_udt((2, chains, N))
+
+    def from_right(factors, b):
+        u, d, t = factors
+        a = u * d[..., None, :]
+        for l in reversed(blocks[b]):
+            a = np.exp(alpha * sigma[:, l])[..., None] * (ek @ a)
+        return udt(a, t)
+
+    def from_left(factors, b):
+        u, d, t = factors
+        a = u * d[..., None, :]
+        for l in blocks[b]:
+            a = ek @ (np.exp(alpha * sigma[:, l])[..., None] * a)
+        return udt(a, t)
+
+    while True:
+        right = [one]
+        for b in reversed(range(len(blocks))):
+            right.append(from_right(right[-1], b))
+        left, g, error = one, None, 0.0
+        for b, slices in enumerate(blocks):
+            g_new, sign, logabs = green(left, right[len(blocks) - b])
+            if b > 0:
+                error = max(error, np.abs(g - g_new).max())
+            g, logw = g_new, logabs.sum(0)
+            for l in slices:
+                v = np.exp(alpha * sigma[:, l])
+                g = v[..., None] * g / v[..., None, :]
+                for i in range(N):
+                    delta = np.exp(-2.0 * alpha[..., 0] * sigma[:, l, i]) - 1.0
+                    ratio = 1.0 + delta * (1.0 - g[..., i, i])
+                    r = np.abs(ratio[0] * ratio[1])
+                    accept = rng.random(chains) < r
+                    sign = np.where(accept, sign * np.sign(ratio), sign)
+                    logw[accept] += np.log(r[accept])
+                    row = -g[..., i, :]
+                    row[..., i] += 1.0
+                    col = np.where(accept, delta / ratio, 0.0)[..., None] * g[..., :, i]
+                    g -= np.einsum("sci,scj->scij", col, row)
+                    sigma[accept, l, i] *= -1.0
+                g = ek @ g @ ek_inv
+            left = from_left(left, b)
+        yield sigma, sign, logw, error
