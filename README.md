@@ -74,6 +74,6 @@ L = 4, 6, 8; 32 independent chains, 20 sweeps discarded. k is the number of nega
 | 4 | 0 | 0.6 | 6 | 36 / 3840 | 0.9 | 0.9677 to 0.9902 | 0.006 ± 0.002 |
 | 4 | 0 | 0.6 | 8 | 3 / 1920 | 1.0 | 0.9826 to 0.9999 | 0.004 ± 0.001 |
 
-At U = 2 no negative sign was found. At U = 4 negative signs are resolved at every perturbation. With these three sizes and this accuracy the rule gives "undecided" for all eight comparisons. L = 12 (M = 120) takes about 0.9 s of processor time per sweep and chain.
+At U = 2 no negative sign was found. At U = 4 negative signs are resolved at every perturbation. With these three sizes and this accuracy the rule gives "undecided" for all eight comparisons: an exponential and a power law both agree with the data. The result of such a comparison depends on the number of samples and on the sizes. The table is supporting evidence and does not answer the two open questions (is the rate at least c₀t'² for t' ≤ 0.3, and is it positive for every μ ≤ 0.6, as L → ∞), which need a proof. L = 12 (M = 120) takes about 0.9 s of processor time per sweep and chain.
 
 At U = 2 the sign problem is weak but present: `negative_fields.json` contains, for each of the four perturbations, one field at L = 4, M = 40 with W < 0. `verify.py` confirms the signs with 120-digit arithmetic.
